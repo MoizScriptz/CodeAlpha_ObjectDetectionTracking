@@ -3,5 +3,8 @@ __pycache__/
 *.pyc
 .DS_Store
 *.pt
+*.weights
+models/
 output.mp4
+test_input.mp4
 runs/

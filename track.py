@@ -1,41 +1,93 @@
-"""Real-time object detection and tracking with YOLOv8 + Deep SORT.
+"""Real-time object detection and tracking: YOLOv4-tiny (OpenCV DNN) + SORT.
+
+No PyTorch/TensorFlow dependency — detection runs through OpenCV's DNN module
+(Darknet backend) and tracking uses a small self-contained SORT implementation
+(Kalman filter + Hungarian algorithm), so this runs on any platform OpenCV
+supports.
 
 Usage:
     python track.py --source 0                 # webcam
-    python track.py --source path/to/video.mp4 # video file
-    python track.py --source video.mp4 --save   # also write annotated output to disk
+    python track.py --source path/to/video.mp4  # video file
+    python track.py --source video.mp4 --save    # also write annotated output to disk
 """
 import argparse
+from pathlib import Path
 
 import cv2
-from deep_sort_realtime.deepsort_tracker import DeepSort
-from ultralytics import YOLO
+import numpy as np
+
+from download_model import MODELS_DIR, download_all
+from sort import Sort
+
+CONFIG_PATH = MODELS_DIR / "yolov4-tiny.cfg"
+WEIGHTS_PATH = MODELS_DIR / "yolov4-tiny.weights"
+NAMES_PATH = MODELS_DIR / "coco.names"
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="YOLOv8 + Deep SORT object detection & tracking")
+    parser = argparse.ArgumentParser(description="YOLOv4-tiny + SORT object detection & tracking")
     parser.add_argument("--source", default="0", help="Webcam index (e.g. 0) or path to a video file")
-    parser.add_argument("--model", default="yolov8n.pt", help="Ultralytics YOLO model weights")
     parser.add_argument("--conf", type=float, default=0.4, help="Detection confidence threshold")
+    parser.add_argument("--nms", type=float, default=0.4, help="Non-max suppression IoU threshold")
     parser.add_argument("--save", action="store_true", help="Save annotated output to output.mp4")
     parser.add_argument("--no-display", action="store_true", help="Don't open a live preview window")
     return parser.parse_args()
 
 
 def resolve_source(source: str):
-    # Allow numeric strings to mean a webcam index.
     try:
         return int(source)
     except ValueError:
         return source
 
 
+def load_net():
+    if not (CONFIG_PATH.exists() and WEIGHTS_PATH.exists() and NAMES_PATH.exists()):
+        download_all()
+    net = cv2.dnn.readNetFromDarknet(str(CONFIG_PATH), str(WEIGHTS_PATH))
+    net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+    net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+    classes = NAMES_PATH.read_text().strip().split("\n")
+    out_layer_names = net.getUnconnectedOutLayersNames()
+    return net, classes, out_layer_names
+
+
+def detect(net, out_layer_names, classes, frame, conf_threshold, nms_threshold):
+    height, width = frame.shape[:2]
+    blob = cv2.dnn.blobFromImage(frame, 1 / 255.0, (416, 416), swapRB=True, crop=False)
+    net.setInput(blob)
+    outputs = net.forward(out_layer_names)
+
+    boxes, confidences, class_ids = [], [], []
+    for output in outputs:
+        for detection in output:
+            scores = detection[5:]
+            class_id = int(np.argmax(scores))
+            confidence = float(scores[class_id])
+            if confidence < conf_threshold:
+                continue
+            cx, cy, w, h = detection[0:4] * np.array([width, height, width, height])
+            x1 = int(cx - w / 2)
+            y1 = int(cy - h / 2)
+            boxes.append([x1, y1, int(w), int(h)])
+            confidences.append(confidence)
+            class_ids.append(class_id)
+
+    indices = cv2.dnn.NMSBoxes(boxes, confidences, conf_threshold, nms_threshold)
+    detections = []
+    for i in np.array(indices).flatten() if len(indices) > 0 else []:
+        x1, y1, w, h = boxes[i]
+        x2, y2 = x1 + w, y1 + h
+        detections.append((x1, y1, x2, y2, classes[class_ids[i]]))
+    return detections
+
+
 def main():
     args = parse_args()
     source = resolve_source(args.source)
 
-    model = YOLO(args.model)
-    tracker = DeepSort(max_age=30)
+    net, classes, out_layer_names = load_net()
+    tracker = Sort(max_age=15, min_hits=3, iou_threshold=0.3)
 
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -46,8 +98,10 @@ def main():
         fps = cap.get(cv2.CAP_PROP_FPS) or 20
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter("output.mp4", fourcc, fps, (width, height))
+        # MJPG/AVI uses OpenCV's built-in codec, so saving works even on
+        # builds without FFmpeg (unlike mp4v, which silently fails to open).
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        writer = cv2.VideoWriter("output.avi", fourcc, fps, (width, height))
 
     print("Press 'q' to quit." if not args.no_display else "Running headless; Ctrl+C to stop.")
 
@@ -57,25 +111,11 @@ def main():
             if not ok:
                 break
 
-            results = model(frame, conf=args.conf, verbose=False)[0]
+            detections = detect(net, out_layer_names, classes, frame, args.conf, args.nms)
+            tracks = tracker.update(detections)
 
-            detections = []
-            for box in results.boxes:
-                x1, y1, x2, y2 = box.xyxy[0].tolist()
-                conf = float(box.conf[0])
-                cls_id = int(box.cls[0])
-                label = model.names[cls_id]
-                w, h = x2 - x1, y2 - y1
-                detections.append(([x1, y1, w, h], conf, label))
-
-            tracks = tracker.update_tracks(detections, frame=frame)
-
-            for track in tracks:
-                if not track.is_confirmed():
-                    continue
-                track_id = track.track_id
-                x1, y1, x2, y2 = map(int, track.to_ltrb())
-                label = track.get_det_class() or "object"
+            for x1, y1, x2, y2, track_id, label in tracks:
+                x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
                 cv2.putText(
                     frame,
